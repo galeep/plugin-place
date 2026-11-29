@@ -18,9 +18,9 @@
     "repo": "K-Dense-AI/claude-scientific-writer"
   },
   "caveman": {
-    "version": "v4.1.0",
-    "sha": "1e91f1306d602d4ca23618701b1185575ae1869b",
-    "describe": "v4.1.0",
+    "version": "v5.0.0",
+    "sha": "4df9715b97f1e7bfb2d5ca8a25a3a4526a8f977e",
+    "describe": "v5.0.0",
     "repo": "JuliusBrussee/caveman"
   }
 }
