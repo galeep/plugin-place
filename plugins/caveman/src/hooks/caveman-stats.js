@@ -158,9 +158,17 @@ function totalCounts(counts) {
     : { value: total, availability: complete ? 'complete' : 'partial' };
 }
 
-function parseSession(filePath) {
+const PARSE_CHUNK_BYTES = 256 * 1024;
+const RECORD_BUDGET_MS = 3200;
+
+function parseSession(filePath, options = {}) {
   // The caller reports read failure separately from an empty conversation.
-  const raw = fs.readFileSync(filePath, 'utf8');
+  // Stream in fixed chunks and pre-filter lines before JSON.parse so large
+  // transcripts filled with tool_result/progress records never blow memory or
+  // exceed Claude Code's 5s SessionEnd hook timeout (#1566).
+  const budgetMs = Number.isFinite(options.budgetMs) ? options.budgetMs : Infinity;
+  const deadline = Number.isFinite(budgetMs) ? Date.now() + budgetMs : Infinity;
+  const fd = fs.openSync(filePath, 'r');
   let model = null;
   const messages = []; // one response, including responses whose usage is absent
   // Claude Code writes one JSONL line PER CONTENT BLOCK of an API response
@@ -171,11 +179,13 @@ function parseSession(filePath) {
   // Entries without a message.id (synthetic/legacy logs) keep per-line
   // counting — there is no key to dedupe on.
   const seenResponses = new Map();
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
+  let timedOut = false;
+
+  const processLine = (line) => {
+    if (!line || line.indexOf('"assistant"') === -1) return;
     let entry;
-    try { entry = JSON.parse(line); } catch { continue; }
-    if (!entry || entry.type !== 'assistant' || !entry.message || typeof entry.message !== 'object') continue;
+    try { entry = JSON.parse(line); } catch { return; }
+    if (!entry || entry.type !== 'assistant' || !entry.message || typeof entry.message !== 'object') return;
     if (!model && entry.message.model) model = entry.message.model;
     const key = entry.message.id ? (entry.requestId || '') + ':' + entry.message.id : null;
     let response = key ? seenResponses.get(key) : null;
@@ -194,13 +204,53 @@ function parseSession(filePath) {
     if (response.cacheReadTokens === null && isTokenCount(usage.cache_read_input_tokens)) {
       response.cacheReadTokens = usage.cache_read_input_tokens;
     }
+  };
+
+  try {
+    const buf = Buffer.allocUnsafe(PARSE_CHUNK_BYTES);
+    let carry = Buffer.alloc(0);
+    let chunksRead = 0;
+    for (;;) {
+      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        timedOut = true;
+        break;
+      }
+      const bytesRead = fs.readSync(fd, buf, 0, PARSE_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+      chunksRead++;
+      const chunk = carry.length > 0
+        ? Buffer.concat([carry, buf.subarray(0, bytesRead)])
+        : buf.subarray(0, bytesRead);
+      let start = 0;
+      let nl = chunk.indexOf(0x0a, start);
+      while (nl !== -1) {
+        // Fast binary check before UTF-8 decoding huge non-assistant lines.
+        const lineBuf = chunk.subarray(start, nl);
+        if (lineBuf.length > 0 && lineBuf.includes('"assistant"')) {
+          processLine(lineBuf.toString('utf8'));
+        }
+        start = nl + 1;
+        nl = chunk.indexOf(0x0a, start);
+      }
+      carry = start < chunk.length ? Buffer.from(chunk.subarray(start)) : Buffer.alloc(0);
+      if (Number.isFinite(deadline) && (chunksRead & 7) === 0 && Date.now() >= deadline) {
+        timedOut = true;
+        break;
+      }
+    }
+    if (!timedOut && carry.length > 0 && carry.includes('"assistant"')) {
+      processLine(carry.toString('utf8'));
+    }
+  } finally {
+    try { fs.closeSync(fd); } catch {}
   }
+
   const output = totalCounts(messages.map(m => ({ value: m.outputTokens })));
   const cacheRead = totalCounts(messages.map(m => ({ value: m.cacheReadTokens })));
   return {
     outputTokens: output.value, outputAvailability: output.availability,
     cacheReadTokens: cacheRead.value, cacheReadAvailability: cacheRead.availability,
-    turns: messages.length, model, messages,
+    turns: messages.length, model, messages, timedOut,
   };
 }
 
@@ -523,11 +573,18 @@ function recordSnapshot({ claudeDir, historyPath, sessionFile, parsed, sessionId
   return { mode, attribution };
 }
 
+function detectHost(env = process.env) {
+  if (env.GEMINI_CLI === '1') return 'gemini';
+  if (env.CAVEMAN_HOST === 'omp' || env.OMP_PROFILE !== undefined || env.PI_CODING_AGENT_DIR !== undefined || env.PI_CONFIG_DIR === '.omp') {
+    return 'omp';
+  }
+  return 'claude';
+}
+
 function main() {
   const args = process.argv.slice(2);
   const hostIdx = args.indexOf('--host');
-  const host = hostIdx !== -1 ? args[hostIdx + 1]
-    : process.env.GEMINI_CLI === '1' ? 'gemini' : 'claude';
+  const host = hostIdx !== -1 ? args[hostIdx + 1] : detectHost(process.env);
   if (host === 'gemini') {
     // Gemini CLI's ShellExecutionService identifies child commands with
     // GEMINI_CLI=1. Its statistics live in the host session, not Claude JSONL.
@@ -535,8 +592,14 @@ function main() {
     process.stdout.write('Gemini CLI: use /stats model for current session token usage, or /stats session for session statistics.\nCaveman savings: unknown. Claude Code transcripts are not Gemini usage.\n');
     return;
   }
+  if (host === 'omp') {
+    // Oh My Pi (OMP) stores its own session transcripts outside Claude Code's
+    // JSONL layout. Stop before reading or touching Claude Code history/flags (#1531).
+    process.stdout.write('Oh My Pi (OMP): use /usage or your OMP session view for current session token usage.\nCaveman savings: unknown. Claude Code transcripts are not OMP usage.\n');
+    return;
+  }
   if (host !== 'claude') {
-    process.stderr.write('caveman-stats: --host must be claude or gemini.\n');
+    process.stderr.write('caveman-stats: --host must be claude, gemini, or omp.\n');
     process.exitCode = 2;
     return;
   }
@@ -602,7 +665,9 @@ function recordFromHook(payload) {
   if (!data || typeof data.transcript_path !== 'string' || !data.transcript_path) return;
   const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   const sessionFile = data.transcript_path;
-  const parsed = parseSession(sessionFile);
+  const parsed = parseSession(sessionFile, { budgetMs: RECORD_BUDGET_MS });
+  // Never write a truncated snapshot if the SessionEnd time budget expired.
+  if (parsed.timedOut) return;
   recordSnapshot({
     claudeDir,
     historyPath: path.join(claudeDir, '.caveman-history.jsonl'),
