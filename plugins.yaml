@@ -31,10 +31,10 @@ upstreams:
     author: K-Dense Inc.
   caveman:
     submodule: vendor/caveman
-    pinned_tag: v4.1.0
+    pinned_tag: v5.1.0
     upstream_repo: JuliusBrussee/caveman
     license: MIT
-    license_fingerprint: 116e9e70809ae7541aa950fb2fbc159194b4a8f60c2645294fc2a3ec31f7a6e2
+    license_fingerprint: 044d8c897e0642929ec7ddc93cbf2830e93c5822b94b3c8d62d29451cf58fb4f
     author: Julius Brussee
 plugins:
 - name: sci-bioinformatics-genomics
